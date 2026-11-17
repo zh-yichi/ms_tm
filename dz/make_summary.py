@@ -9,6 +9,7 @@ ccsd/*/*.ccsd.json (run_ccsd.py) and writes
   summary_table.csv   the same as the tsv, comma separated, for a spreadsheet (Google Sheets)
 Absolute SCF energies are given to 1e-8 Eh and CCSD energies to 1e-6 Eh.
 
+n_elec = number of electrons (all electrons), n_AO = number of basis functions.
 The header has two rows: the method (RHF / ROHF, UHF, CCSD) and below it the initial guess.
 SCF, for RHF/ROHF and for UHF:
   minao           absolute energy from the minao guess (Eh)
@@ -17,6 +18,7 @@ SCF, for RHF/ROHF and for UHF:
   best            'All' if all guesses agree, otherwise the first guess (in column order)
                   that reaches the lowest solution
 CCSD, frozen core (pyscf chemcore), total energy (Eh) on the lowest solution of each kind:
+  n_frozen        number of frozen (doubly occupied core) orbitals in the CCSD
   on RHF/ROHF     RCCSD (closed shell) or UCCSD on the ROHF determinant (open shell)
   on UHF          UCCSD on the lowest UHF solution
 '*' and 'n/a' are explained in the notes at the bottom of both files.  summary_table.md uses
@@ -52,6 +54,7 @@ for n in names:
     for m in ('rhf', 'uhf'):
         r = S[(n, m)]
         row['charge'], row['mult'] = r['charge'], r['mult']
+        row['nelec'], row['nao'] = sum(r['nelec']), r['nao']
         cand = {c['guess']: c for c in r['candidates']}
         ok = {g: cand[g] for g in GL[m] if usable(cand.get(g))}
         for g in GL[m]:
@@ -79,17 +82,21 @@ for n in names:
             warn.append('%s %s: the CCSD reference (E_SCF=%.8f, guess %s) is %+.4f mEh from the lowest of the '
                         'guesses in the table' % (n, m, cc['e_hf'], r.get('init_guess'), (cc['e_hf'] - lo) * 1e3))
     row['rhf_type'] = 'ROHF' if row['mult'] > 1 else 'RHF'
+    nf = {C[(n, m)]['n_frozen'] for m in ('rhf', 'uhf') if C.get((n, m), {}).get('n_frozen') is not None}
+    if len(nf) > 1:
+        warn.append('%s: different numbers of frozen orbitals in the two CCSD calculations: %s' % (n, sorted(nf)))
+    row['nfrz'] = min(nf) if nf else None
     rows.append(row)
 
 def cells(r, nd, ne=8, nc=6):       # digits: relative (mEh), SCF (Eh), CCSD (Eh)
     fe = lambda x: 'n/a' if x is None else '%.*f' % (ne, x)
     fd = lambda x: 'n/a' if x is None else ('%.*f' % (nd, x)).replace('-0.' + '0' * nd, '0.' + '0' * nd)
     fc = lambda a: 'n/a' if a['cc'] is None else '%.*f' % (nc, a['cc']) + ('' if a['cc_conv'] else '*')
-    x = [r['system'], r['hash'], str(r['charge']), str(r['mult']), r['rhf_type']]
+    x = [r['system'], r['hash'], str(r['charge']), str(r['mult']), r['rhf_type'], str(r['nelec']), str(r['nao'])]
     for m in ('rhf', 'uhf'):
         a = r[m]
         x += [fe(a['e0']) + ('' if a['e0_ok'] or a['e0'] is None else '*')] + [fd(a['d'][g]) for g in GL[m][1:]] + [a['label']]
-    return x + ['%.4f' % r['uhf']['s2'], fc(r['rhf']), fc(r['uhf'])]
+    return x + ['%.4f' % r['uhf']['s2'], 'n/a' if r['nfrz'] is None else str(r['nfrz']), fc(r['rhf']), fc(r['uhf'])]
 
 sysname = lambda r: '%s (%s)' % (r['system'], r['hash'])
 FOOT = [
@@ -110,10 +117,15 @@ FOOT = [
 ]
 
 GENERAL = [
+    "n_elec = total number of electrons of the complex (all electrons, including the core); "
+    "n_AO = number of atomic orbital basis functions (cc-pVDZ-DK, spherical).",
     "SCF energies: the minao column is the absolute energy (Eh) obtained from the minao initial guess. "
     "The columns of the other initial guesses (atom, huckel, and RHF = UHF started from the RHF/ROHF "
     "orbitals) are differences from the minao energy of the same method, E(guess) - E(minao), in mEh; "
     "a negative value means that guess gave a lower energy than minao.",
+    "n_frozen = number of lowest-energy doubly occupied orbitals kept frozen (not correlated) in the CCSD "
+    "calculations: the chemical core of the atoms as defined in pyscf (pyscf.data.elements.chemcore); "
+    "the same for the RHF/ROHF- and UHF-based calculation.",
     "CCSD energies: total energies (Eh) of CCSD calculations that use the lowest SCF solution as the "
     "reference: the lowest RHF/ROHF solution for 'on RHF/ROHF' and the lowest UHF solution for 'on UHF' "
     "(the guess named in the 'best' column), not necessarily the minao solution."
@@ -125,10 +137,10 @@ GENERAL.append("Data and scripts (geometries, SCF and CCSD inputs and outputs; t
                "dz/make_summary.py): " + REPO)
 
 # two header rows: the method on the first, the initial guess (or quantity) on the second
-LEAD = ['system', 'hash', 'charge', 'mult', 'rhf_type']
+LEAD = ['system', 'hash', 'charge', 'mult', 'rhf_type', 'n_elec', 'n_AO']
 GROUPS = [('RHF / ROHF', ['minao (Eh)'] + [col(g) + ' (mEh)' for g in GL['rhf'][1:]] + ['best']),
           ('UHF', ['minao (Eh)'] + [col(g) + ' (mEh)' for g in GL['uhf'][1:]] + ['best', '<S^2>']),
-          ('CCSD (Eh)', ['on RHF/ROHF', 'on UHF'])]
+          ('CCSD', ['n_frozen', 'on RHF/ROHF (Eh)', 'on UHF (Eh)'])]
 
 with open(os.path.join(here, 'summary_table.md'), 'w') as f:
     f.write('sfX2C-1e / cc-pVDZ-DK.  SCF (columns RHF / ROHF and UHF): second-order (Newton) solver, internal '
