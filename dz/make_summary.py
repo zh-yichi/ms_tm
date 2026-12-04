@@ -6,7 +6,8 @@ Reads results_newton/*/*.json (rerun_newton.py; second-order SCF only) and
 ccsd/*/*.ccsd.json (run_ccsd.py) and writes
   summary_table.md    markdown table
   summary_table.tsv   the same with space-aligned columns and more digits in the relative energies
-  summary_table.csv   the same as the tsv, comma separated, for a spreadsheet (Google Sheets)
+  summary_table.csv   for a spreadsheet (Google Sheets): only the lowest RHF/ROHF and UHF energy
+                      for the SCF, then the same CCSD columns
 Absolute SCF energies are given to 1e-8 Eh and CCSD energies to 1e-6 Eh.
 
 n_elec = number of electrons (all electrons), n_AO = number of basis functions.
@@ -21,6 +22,7 @@ CCSD, frozen core (pyscf chemcore), total energy (Eh) on the lowest solution of 
   n_frozen        number of frozen (doubly occupied core) orbitals in the CCSD
   on RHF/ROHF     RCCSD (closed shell) or UCCSD on the ROHF determinant (open shell)
   on UHF          UCCSD on the lowest UHF solution
+  time ... (s)    wall time of each CCSD calculation (time_s of the ccsd json)
 '*' and 'n/a' are explained in the notes at the bottom of both files.  summary_table.md uses
 an html table, because a markdown table cannot have a header cell spanning several columns.
 
@@ -71,7 +73,7 @@ for n in names:
         row[m] = {'e0': e0, 'e0_ok': 'minao' in ok, 'lowest': lo, 's2': ok[best[0]].get('s2'),
                   'label': 'All' if len(ok) == len(GL[m]) and spread < AGREE else col(best[0]),
                   'd': {g: (ok[g]['energy'] - e0) * 1e3 if g in ok and e0 is not None else None for g in GL[m][1:]},
-                  'cc': cc.get('e_tot'), 'cc_conv': bool(cc.get('converged')), 'cc_type': cc.get('cc_type')}
+                  'cc': cc.get('e_tot'), 'cc_time': cc.get('time_s'), 'cc_conv': bool(cc.get('converged')), 'cc_type': cc.get('cc_type')}
         if not cc:
             warn.append('%s %s: no CCSD record' % (n, m))
         elif not cc.get('converged'):
@@ -96,11 +98,13 @@ def cells(r, nd, ne=8, nc=6):       # digits: relative (mEh), SCF (Eh), CCSD (Eh
     for m in ('rhf', 'uhf'):
         a = r[m]
         x += [fe(a['e0']) + ('' if a['e0_ok'] or a['e0'] is None else '*')] + [fd(a['d'][g]) for g in GL[m][1:]] + [a['label']]
-    return x + ['%.4f' % r['uhf']['s2'], 'n/a' if r['nfrz'] is None else str(r['nfrz']), fc(r['rhf']), fc(r['uhf'])]
+    ft = lambda a: 'n/a' if a['cc'] is None or a['cc_time'] is None else '%.0f' % a['cc_time'] + ('' if a['cc_conv'] else '*')
+    return x + ['%.4f' % r['uhf']['s2'], 'n/a' if r['nfrz'] is None else str(r['nfrz']), fc(r['rhf']), fc(r['uhf']),
+                ft(r['rhf']), ft(r['uhf'])]
 
 sysname = lambda r: '%s (%s)' % (r['system'], r['hash'])
 FOOT = [
-    "*   on a CCSD energy: the CCSD did not converge within the maximum number of cycles; "
+    "*   on a CCSD energy or time: the CCSD did not converge within the maximum number of cycles; "
     "the energy of the last cycle is given and should not be used as a converged value"
     + ''.join(' [%s: %s]' % (lab, ', '.join(sysname(r) for r in rows if r[m]['cc'] is not None and not r[m]['cc_conv']))
               for m, lab in (('rhf', 'on RHF/ROHF'), ('uhf', 'on UHF'))
@@ -126,6 +130,10 @@ GENERAL = [
     "n_frozen = number of lowest-energy doubly occupied orbitals kept frozen (not correlated) in the CCSD "
     "calculations: the chemical core of the atoms as defined in pyscf (pyscf.data.elements.chemcore); "
     "the same for the RHF/ROHF- and UHF-based calculation.",
+    "CCSD times: wall time in seconds of each CCSD calculation, including the rebuild of the SCF object "
+    "(integrals, Fock matrix) from the stored orbitals. They are only a rough guide: the calculations ran "
+    "several at a time on one 32-core node with 4 threads each (8 threads for the calculations that were "
+    "rerun with the looser thresholds), and a non-converged calculation ran the full 200 cycles.",
     "CCSD energies: total energies (Eh) of CCSD calculations that use the lowest SCF solution as the "
     "reference: the lowest RHF/ROHF solution for 'on RHF/ROHF' and the lowest UHF solution for 'on UHF' "
     "(the guess named in the 'best' column), not necessarily the minao solution."
@@ -140,7 +148,7 @@ GENERAL.append("Data and scripts (geometries, SCF and CCSD inputs and outputs; t
 LEAD = ['system', 'hash', 'charge', 'mult', 'rhf_type', 'n_elec', 'n_AO']
 GROUPS = [('RHF / ROHF', ['minao (Eh)'] + [col(g) + ' (mEh)' for g in GL['rhf'][1:]] + ['best']),
           ('UHF', ['minao (Eh)'] + [col(g) + ' (mEh)' for g in GL['uhf'][1:]] + ['best', '<S^2>']),
-          ('CCSD', ['n_frozen', 'on RHF/ROHF (Eh)', 'on UHF (Eh)'])]
+          ('CCSD', ['n_frozen', 'on RHF/ROHF (Eh)', 'on UHF (Eh)', 'time RHF/ROHF (s)', 'time UHF (s)'])]
 
 with open(os.path.join(here, 'summary_table.md'), 'w') as f:
     f.write('sfX2C-1e / cc-pVDZ-DK.  SCF (columns RHF / ROHF and UHF): second-order (Newton) solver, internal '
@@ -180,22 +188,38 @@ with open(os.path.join(here, 'summary_table.tsv'), 'w') as f:
         f.write(line(x))
     f.write(''.join('# %s\n' % t for t in GENERAL + FOOT))
 
-# csv for a spreadsheet (Google Sheets: File > Import > Upload).  Two header rows as in the
-# other files; csv has no merged cells, so the method stands over the first column of its group.
+# csv for a spreadsheet (Google Sheets: File > Import > Upload).  Shorter than the other two
+# files: for the SCF only the lowest RHF/ROHF and UHF energy (over the initial guesses of the
+# table) is kept.  csv has no merged cells, so the group name stands over its first column.
 import csv
+CSV_GROUPS = [('SCF, lowest', ['RHF/ROHF (Eh)', 'UHF (Eh)']),
+              ('CCSD', ['n_frozen', 'RCCSD (Eh)', 'UCCSD (Eh)', 'time RCCSD (s)', 'time UCCSD (s)'])]
+# the csv calls the two CCSD columns RCCSD and UCCSD
+csvname = lambda t: t.replace("'on RHF/ROHF'", "'RCCSD'").replace("'on UHF'", "'UCCSD'") \
+                     .replace('on RHF/ROHF:', 'RCCSD:').replace('on UHF:', 'UCCSD:')
+CSV_NOTES = ["SCF energies: lowest energy (Eh) found with the second-order (Newton) SCF solver over the initial "
+             "guesses minao, atom and huckel (and, for UHF, the RHF/ROHF orbitals), internal instabilities "
+             "followed. The energy of every guess is in summary_table.md / .tsv of the repository."] \
+    + [csvname(t.replace(" (the guess named in the 'best' column), not necessarily the minao solution",
+                         ". For open-shell complexes (mult > 1) the 'RCCSD' column is a spin-unrestricted "
+                         "CCSD on the ROHF determinant, since pyscf has no spin-restricted open-shell CCSD"))
+       for t in GENERAL if not t.startswith('SCF energies')] \
+    + [csvname(t) for t in FOOT if 'minao SCF energy' not in t]
 with open(os.path.join(here, 'summary_table.csv'), 'w', newline='') as f:
     wr = csv.writer(f)
-    wr.writerow([''] * len(LEAD) + [c for g, sub in GROUPS for c in [g] + [''] * (len(sub) - 1)])
-    wr.writerow(LEAD + [h for g, sub in GROUPS for h in sub])
+    keep = [i for i, h in enumerate(LEAD) if h != 'rhf_type']      # no rhf_type column in the csv
+    wr.writerow([''] * len(keep) + [c for g, sub in CSV_GROUPS for c in [g] + [''] * (len(sub) - 1)])
+    wr.writerow([LEAD[i] for i in keep] + [h for g, sub in CSV_GROUPS for h in sub])
+    ncc = len(GROUPS[-1][1])
     for r in rows:
         x = cells(r, 4)
-        # written as a text formula: a spreadsheet would otherwise read hashes such as
-        # '83e3' or '0607' as the numbers 83000 and 607
-        x[1] = '="%s"' % x[1]
-        wr.writerow(x)
+        # the hash is written as a text formula: a spreadsheet would otherwise read hashes
+        # such as '83e3' or '0607' as the numbers 83000 and 607
+        wr.writerow(['="%s"' % x[i] if LEAD[i] == 'hash' else x[i] for i in keep]
+                    + ['%.8f' % r['rhf']['lowest'], '%.8f' % r['uhf']['lowest']] + x[-ncc:])
     wr.writerow([])
     wr.writerow(['Notes:'])
-    for t in GENERAL + FOOT:
+    for t in CSV_NOTES:
         wr.writerow([' '.join(t.split())])
 
 print('%d systems -> summary_table.md, summary_table.tsv, summary_table.csv' % len(rows))
