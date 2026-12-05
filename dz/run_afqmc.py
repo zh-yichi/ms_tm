@@ -27,10 +27,33 @@ The trot output (flags, equilibration, sampling, error analysis) goes to stdout.
   python run_afqmc.py                 # all systems (finished ones are skipped)
   python run_afqmc.py a.xyz b.xyz     # only these (stems or xyz files)
   python run_afqmc.py --summary       # write <outdir>/summary.tsv and print the problems
-  python run_afqmc.py -h              # walkers, blocks, time step, guide, trial, ...
 
+The settings of the calculation are the block right below; each one can also be given on the
+command line (python run_afqmc.py -h), which is only meant for tests.
 trot must be importable (PYTHONPATH); it uses a GPU when one is visible, else the CPU.
 """
+# ----------------------------------------------------------------------------------------
+# settings
+# ----------------------------------------------------------------------------------------
+GUIDE = 'ucisd'             # propagates the walkers: 'ucisd' or 'uhf'
+TRIAL = 'upt2ccsd_bar'      # energy estimator: 'upt2ccsd_bar' or 'upt2ccsd'
+N_WALKERS = 300
+N_BLOCKS = 1000             # sampling blocks
+TAU_EQL = 30.0              # equilibration, in imaginary time ...
+N_EQL_BLOCKS = None         # ... or as a number of blocks (then TAU_EQL is not used)
+DT = 0.005                  # time step
+N_PROP_STEPS = 50           # time steps per block
+SEED = 7
+CHOL_CUT = 1e-5             # cholesky threshold of the hamiltonian
+MIXED_PRECISION = True      # trot's single precision contractions with double precision sums
+N_CHUNKS = None             # walker chunks (None: sized by trot)
+NCHOL_CHUNK = None          # cholesky vectors per step of the estimator (None: sized by trot)
+CHECK_ECORR = False         # recompute the CCSD correlation energy from the stored amplitudes
+MEMORY = 40000              # MB for pyscf
+SCF_DIR = 'results_newton'  # <stem>/<stem>.uhf.chk       } folders next to
+CC_DIR = 'ccsd'             # <stem>/<stem>.uhf.ccsd.h5   } this script
+OUT_DIR = 'afqmc'           # output                      }
+# ----------------------------------------------------------------------------------------
 import argparse
 import glob
 import json
@@ -110,8 +133,8 @@ def run_one(mol, chk, h5f, out_h5, a):
     if not rec['ccsd_converged']:
         rec['note'].append('CCSD amplitudes are NOT CONVERGED')
 
+    from trot.afqmc import AfqmcMixed          # must come before jax: it sets up jax (GPU, memory) on import
     import jax
-    from trot.afqmc import AfqmcMixed          # configures jax (GPU if visible) on import
     eql = dict(n_eql_blocks=a.n_eql_blocks) if a.n_eql_blocks is not None else dict(tau_eql=a.tau_eql)
     af = AfqmcMixed(mycc, guide=a.guide, trial=a.trial, n_walkers=a.n_walkers, n_blocks=a.n_blocks,
                     dt=a.dt, n_prop_steps=a.n_prop_steps, seed=a.seed, chol_cut=a.chol_cut,
@@ -182,30 +205,27 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('systems', nargs='*', help='stems or xyz files (default: all under --xyzdir)')
     ap.add_argument('--xyzdir', default=os.path.join(here, '..', 'xyzfiles'))
-    ap.add_argument('--scfdir', default=os.path.join(here, 'results_newton'),
+    ap.add_argument('--scfdir', default=os.path.join(here, SCF_DIR),
                     help='folder with <stem>/<stem>.uhf.chk (default: %(default)s)')
-    ap.add_argument('--ccdir', default=os.path.join(here, 'ccsd'),
+    ap.add_argument('--ccdir', default=os.path.join(here, CC_DIR),
                     help='folder with <stem>/<stem>.uhf.ccsd.h5 (default: %(default)s)')
-    ap.add_argument('--outdir', default=os.path.join(here, 'afqmc'))
-    ap.add_argument('--guide', default='ucisd', choices=['ucisd', 'uhf'], help='propagates the walkers')
-    ap.add_argument('--trial', default='upt2ccsd_bar', choices=['upt2ccsd_bar', 'upt2ccsd'],
-                    help='energy estimator (default: %(default)s)')
-    ap.add_argument('--n-walkers', type=int, default=300)
-    ap.add_argument('--n-blocks', type=int, default=600, help='sampling blocks')
-    ap.add_argument('--tau-eql', type=float, default=25.0, help='equilibration, in imaginary time')
-    ap.add_argument('--n-eql-blocks', type=int, default=None, help='equilibration blocks (instead of --tau-eql)')
-    ap.add_argument('--dt', type=float, default=0.005, help='time step')
-    ap.add_argument('--n-prop-steps', type=int, default=50, help='time steps per block')
-    ap.add_argument('--seed', type=int, default=7)
-    ap.add_argument('--chol-cut', type=float, default=1e-5, help='cholesky threshold of the hamiltonian')
-    ap.add_argument('--mixed-precision', choices=['on', 'off'], default='on',
-                    help="trot's single precision contractions with double precision sums (default: on)")
-    ap.add_argument('--n-chunks', type=int, default=None, help='walker chunks (default: sized by trot)')
-    ap.add_argument('--nchol-chunk', type=int, default=None,
-                    help='cholesky vectors per step of the estimator (default: sized by trot)')
-    ap.add_argument('--check-ecorr', action='store_true',
-                    help='recompute the CCSD correlation energy from the stored amplitudes')
-    ap.add_argument('--memory', type=int, default=4000, help='MB for pyscf')
+    ap.add_argument('--outdir', default=os.path.join(here, OUT_DIR))
+    # the defaults are the settings at the top of this file
+    ap.add_argument('--guide', default=GUIDE, choices=['ucisd', 'uhf'])
+    ap.add_argument('--trial', default=TRIAL, choices=['upt2ccsd_bar', 'upt2ccsd'])
+    ap.add_argument('--n-walkers', type=int, default=N_WALKERS)
+    ap.add_argument('--n-blocks', type=int, default=N_BLOCKS)
+    ap.add_argument('--tau-eql', type=float, default=TAU_EQL)
+    ap.add_argument('--n-eql-blocks', type=int, default=N_EQL_BLOCKS)
+    ap.add_argument('--dt', type=float, default=DT)
+    ap.add_argument('--n-prop-steps', type=int, default=N_PROP_STEPS)
+    ap.add_argument('--seed', type=int, default=SEED)
+    ap.add_argument('--chol-cut', type=float, default=CHOL_CUT)
+    ap.add_argument('--mixed-precision', choices=['on', 'off'], default='on' if MIXED_PRECISION else 'off')
+    ap.add_argument('--n-chunks', type=int, default=N_CHUNKS)
+    ap.add_argument('--nchol-chunk', type=int, default=NCHOL_CHUNK)
+    ap.add_argument('--check-ecorr', action='store_true', default=CHECK_ECORR)
+    ap.add_argument('--memory', type=int, default=MEMORY)
     ap.add_argument('--force', action='store_true', help='rerun even if the json exists')
     ap.add_argument('--summary', action='store_true', help='only write summary.tsv and print the problems')
     a = ap.parse_args()
